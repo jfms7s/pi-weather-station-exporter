@@ -109,8 +109,10 @@ cat /sys/bus/iio/devices/iio:device*/in_temp_input          # milli-degrees Cels
 ```
 
 The exporter finds the device by its driver name, so the `iio:deviceN` number does not
-matter. A failed read (the driver returns `EIO` or `ETIMEDOUT`, which the DHT22 does now
-and then) is logged and retried on the next poll.
+matter. The exporter reads the sensor every 15 s (`DHT_POLL_INTERVAL_SECONDS`). A failed
+read (the driver returns `EIO` or `ETIMEDOUT`, which the DHT22 does now and then) is
+retried on the next poll; the log gets one WARNING when reads start failing and one INFO
+line ("DHT22 recovered") when they work again. Good reads log only at DEBUG.
 
 ## Hardware wiring
 
