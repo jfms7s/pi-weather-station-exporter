@@ -44,7 +44,8 @@ WIND_VANE_FULL_SCALE = 65535
 # bit timing and exposes the reading in sysfs, in milli-degrees Celsius and milli-percent.
 IIO_DEVICES_DIR = Path("/sys/bus/iio/devices")
 DHT_IIO_DRIVER_NAME = "dht11"  # the device's `name` is this, or `dht11@<pin in hex>`
-DHT_POLL_INTERVAL_SECONDS = 2
+# Two reads per 30 s Prometheus scrape interval; the DHT22 can't be read faster than 2 s.
+DHT_POLL_INTERVAL_SECONDS = 15
 # After this long without a good read the DHT gauges report NaN instead of the last value.
 DHT_STALE_AFTER_SECONDS = 5 * DHT_POLL_INTERVAL_SECONDS
 
@@ -392,15 +393,37 @@ def start_dht_poller(stop, registry=REGISTRY, read_fn=read_dht):
     return state, thread
 
 
+def poll_dht_and_log(read_fn, state, failing):
+    """Poll the DHT22 once and log only when the sensor changes between working and
+    failing; returns the new `failing` flag for the next call.
+
+    A read that keeps failing logs one WARNING when it starts failing (with traceback only
+    for an unexpected exception; OSError is the driver's normal EIO/ETIMEDOUT) and one INFO
+    line when it recovers. Good reads and repeat failures log at DEBUG, so a steady state
+    writes nothing to the journal. A read with a missing value neither starts nor ends an
+    outage."""
+    try:
+        recorded = poll_dht_once(read_fn, state)
+    except Exception as error:
+        if not failing:
+            log.warning("DHT22 read failed (%s); logging again when it recovers", error,
+                        exc_info=not isinstance(error, OSError))
+        else:
+            log.debug("DHT22 read still failing: %s", error)
+        return True
+    if not recorded:
+        log.debug("DHT22 read returned an incomplete reading")
+        return failing
+    if failing:
+        log.info("DHT22 recovered")
+    log.debug("Temp=%.1f*C Humidity=%.1f%%", state.temperature, state.humidity)
+    return False
+
+
 def scrape_dht_metrics(state, read_fn, stop):
+    failing = False
     while not stop.is_set():
-        try:
-            if poll_dht_once(read_fn, state):
-                log.info("Temp=%.1f*C Humidity=%.1f%%", state.temperature, state.humidity)
-        except OSError as error:
-            log.warning("DHT read failed: %s", error)
-        except Exception:
-            log.exception("unexpected error reading DHT sensor")
+        failing = poll_dht_and_log(read_fn, state, failing)
         stop.wait(DHT_POLL_INTERVAL_SECONDS)
 
 
