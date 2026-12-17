@@ -20,8 +20,14 @@ def hw(monkeypatch):
 def start(hw):
     registry = CollectorRegistry()
     families = ws.create_families(registry)
-    units = ws.start_sensors(hw, hw.GPIO, families)
-    return registry, families, units
+    samplers = ws.start_sensors(hw, hw.GPIO, families)
+    return registry, families, samplers
+
+
+def fail(samplers, sensor, *values):
+    """Make `values` of `sensor` fail to read, and run one sampler cycle."""
+    samplers[sensor].device.raise_on_read.update(values)
+    samplers[sensor].sample()
 
 
 def value(registry, name, **labels):
@@ -29,8 +35,8 @@ def value(registry, name, **labels):
 
 
 def test_fake_readings_are_exported_in_base_units(hw):
-    registry, _, units = start(hw)
-    assert all(device is not None for device in units.values()), units
+    registry, _, samplers = start(hw)
+    assert all(sampler is not None for sampler in samplers.values()), samplers
 
     assert value(registry, "weather_temperature_celsius", sensor="bme280") == 20.0
     assert value(registry, "weather_temperature_celsius", sensor="bmp3xx") == 19.0
@@ -42,8 +48,8 @@ def test_fake_readings_are_exported_in_base_units(hw):
 
 
 def test_failing_bme280_read_is_nan_and_down_while_bmp3xx_stays_up(hw):
-    registry, _, units = start(hw)
-    units["bme280"].raise_on_read.add("temperature")
+    registry, _, samplers = start(hw)
+    fail(samplers, "bme280", "temperature")
 
     text = generate_latest(registry).decode()
 
@@ -55,19 +61,17 @@ def test_failing_bme280_read_is_nan_and_down_while_bmp3xx_stays_up(hw):
 
 
 def test_sensor_comes_back_up_when_its_read_recovers(hw):
-    registry, _, units = start(hw)
-    units["bme280"].raise_on_read.add("humidity")
-    generate_latest(registry)
+    registry, _, samplers = start(hw)
+    fail(samplers, "bme280", "humidity")
     assert value(registry, "weather_sensor_up", sensor="bme280") == 0.0
 
-    units["bme280"].raise_on_read.clear()
-    generate_latest(registry)
+    samplers["bme280"].device.raise_on_read.clear()
+    samplers["bme280"].sample()
     assert value(registry, "weather_sensor_up", sensor="bme280") == 1.0
 
 
-def test_every_read_sensor_is_up_with_a_last_success_after_a_scrape(hw):
-    registry, _, _ = start(hw)
-    generate_latest(registry)  # the scrape performs the reads
+def test_every_read_sensor_is_up_with_a_last_success_after_start_up(hw):
+    registry, _, _ = start(hw)  # start-up takes the first sample
 
     for sensor in ws.SENSOR_READINGS:
         assert value(registry, "weather_sensor_up", sensor=sensor) == 1.0, sensor
@@ -75,47 +79,26 @@ def test_every_read_sensor_is_up_with_a_last_success_after_a_scrape(hw):
         assert last > 1_700_000_000, sensor
 
 
-def test_health_is_collected_after_the_reads_of_the_same_scrape(hw):
-    # The first scrape after start-up must already report the outcome of its own reads.
-    registry, _, units = start(hw)
-    units["bmp3xx"].raise_on_read.add("pressure")
+def test_health_reports_the_latest_sampler_cycle(hw):
+    registry, _, samplers = start(hw)
+    fail(samplers, "bmp3xx", "pressure")
 
-    first = generate_latest(registry).decode()
+    text = generate_latest(registry).decode()
 
-    assert 'weather_sensor_up{sensor="bmp3xx"} 0.0' in first
-    assert 'weather_sensor_up{sensor="bme280"} 1.0' in first
+    assert 'weather_sensor_up{sensor="bmp3xx"} 0.0' in text
+    assert 'weather_sensor_up{sensor="bme280"} 1.0' in text
 
 
 def test_sensor_unavailable_at_startup_is_down_with_nan_last_success(monkeypatch, hw):
     monkeypatch.setattr(hardware_stubs.VEML6075, "raise_on_init", ValueError("no device"))
-    registry, _, units = start(hw)
+    registry, _, samplers = start(hw)
     generate_latest(registry)
 
-    assert units["veml6075"] is None
+    assert samplers["veml6075"] is None
     assert math.isnan(value(registry, "weather_uv_index"))
     assert value(registry, "weather_sensor_up", sensor="veml6075") == 0.0
     assert math.isnan(value(registry, "weather_sensor_last_success_timestamp_seconds",
                             sensor="veml6075"))
-
-
-def test_sensor_health_needs_every_value_ok():
-    clock = iter([100.0, 200.0, 300.0])
-    health = ws.SensorHealth(["a", "b"], wall=lambda: next(clock))
-
-    assert health.up() == 0.0
-    assert math.isnan(health.last_success_unix())
-    health.record("a", True)  # b never read yet: not up, no success
-    assert health.up() == 0.0
-    assert math.isnan(health.last_success_unix())
-    health.record("b", True)
-    assert health.up() == 1.0
-    assert health.last_success_unix() == 100.0
-    health.record("a", False)
-    assert health.up() == 0.0
-    health.record("b", True)  # still down: a's last read failed
-    assert health.last_success_unix() == 100.0
-    health.record("a", True)
-    assert health.last_success_unix() == 200.0
 
 
 def test_seven_anemometer_edges_count_seven_pulses(hw):
@@ -135,9 +118,8 @@ def test_seven_anemometer_edges_count_seven_pulses(hw):
 
 def test_anemometer_unavailable_at_startup_is_absent_not_zero(hw, caplog):
     hw.GPIO.raise_on_add_event_detect = RuntimeError("Failed to add edge detection")
-    registry, _, units = start(hw)
+    registry, _, _ = start(hw)
 
-    assert units["anemometer"] is None
     assert "weather_anemometer_pulses_total" not in generate_latest(registry).decode()
     assert value(registry, "weather_uv_index") == 1.5
 

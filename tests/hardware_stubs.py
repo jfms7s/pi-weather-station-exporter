@@ -3,7 +3,9 @@
 Every fake records what was done to it in ``EVENTS`` (a list of tuples) and can be
 made to fail: set ``raise_on_init`` on a fake class to make construction raise, put an
 attribute name in an instance's ``raise_on_read`` to make reading it raise, or set the
-fake GPIO's ``raise_on_add_event_detect`` to make edge detection setup raise.
+fake GPIO's ``raise_on_add_event_detect`` to make edge detection setup raise. Every
+reading taken from a fake device (successful or not) is appended to ``READS`` as
+``(class name, attribute)``, so tests can count bus accesses.
 """
 
 import sys
@@ -11,6 +13,7 @@ import types
 from typing import ClassVar
 
 EVENTS = []
+READS = []
 
 
 class SensorReadError(RuntimeError):
@@ -33,6 +36,7 @@ class FakeDevice:
         readings = type(self).readings
         if name not in readings:
             raise AttributeError(name)
+        READS.append((type(self).__name__, name))
         if name in self.__dict__.get("raise_on_read", ()):
             raise SensorReadError(f"{type(self).__name__}.{name} read failed")
         return readings[name]
@@ -130,6 +134,7 @@ def install(target=None):
     straight into ``sys.modules``. Returns the dict of fake modules.
     """
     EVENTS.clear()
+    READS.clear()
     modules = build_modules()
     for name, module in modules.items():
         if target is None:
