@@ -1,16 +1,26 @@
 #!/usr/bin/env python3
 
 import functools
-import itertools
 import logging
 import os
+import platform
 import signal
 import threading
 import time
 import types
 from pathlib import Path
+from typing import NamedTuple
 
-from prometheus_client import REGISTRY, Gauge, start_http_server
+from prometheus_client import (
+    REGISTRY,
+    Counter,
+    Gauge,
+    Info,
+    disable_created_metrics,
+    start_http_server,
+)
+
+__version__ = "1.0.0"
 
 log = logging.getLogger("weather_station")
 
@@ -24,19 +34,17 @@ HTTP_PORT = 8705
 # Anemometer: pulse input on a GPIO pin (BCM numbering), internal pull-up, both edges
 # counted.
 ANEMOMETER_PIN = 17
-PULSES_PER_ROTATION = 40   # anemometer edges (rising + falling) per full rotation
+# Anemometer edges (rising + falling) per full rotation, unverified. Not used in the code:
+# rotations per second are rate(weather_anemometer_pulses_total[5m]) / 40 in PromQL.
+PULSES_PER_ROTATION = 40
 
 # Wind vane: analog voltage on a PCF8591 ADC channel (name of the channel constant in the
 # adafruit_pcf8591.pcf8591 module).
 WIND_VANE_ADC_CHANNEL = "A0"
-# rose_direction is the vane reading on a linear, uncalibrated 0-96 scale, not a rose
-# position the sensor reports.
-WIND_DIRECTION_STEPS = 96
-# The divisor the rose_* gauges use. adafruit_pcf8591's AnalogIn.value is the 8-bit
+# The divisor weather_wind_vane_ratio uses. adafruit_pcf8591's AnalogIn.value is the 8-bit
 # reading shifted left by 8 (analog_in.py:70 in 1.0.25), so it tops out at 255 << 8 =
-# 65280 and a full-scale reading gives 0.996, not 1.0. Kept at 65535 so the exported
-# values stay what they were until the owner decides on 65280 (issue note
-# review-wind-vane-scale-and-duplicated-conversion).
+# 65280 and a full-scale reading gives 0.996, not 1.0. Kept at 65535 until the scale fix
+# lands (issue note review-wind-vane-scale-and-duplicated-conversion).
 WIND_VANE_FULL_SCALE = 65535
 
 # DHT22: read through the kernel's `dht11` IIO driver (it handles the DHT22 too),
@@ -56,6 +64,81 @@ BMP_PRESSURE_OVERSAMPLING = 8
 BMP_TEMPERATURE_OVERSAMPLING = 2
 
 VEML6075_INTEGRATION_TIME_MS = 200
+
+
+class MetricFamily(NamedTuple):
+    name: str     # as exposed on /metrics
+    kind: str     # "gauge", "counter" or "info"
+    help: str     # states the unit or range
+    labels: tuple
+
+
+# The metric contract, v1. README "Metrics" has the same table and
+# tests/test_metric_names.py pins it; change a name, unit or label only in a `feat!:`
+# commit, since dashboards copy these names. Every family is created from this table in
+# create_families(), so a half-rename is impossible. The reading families come first: the
+# registry collects in registration order, so the reads a scrape makes are recorded before
+# weather_sensor_up and the last-success timestamps are collected in that same scrape.
+METRICS = (
+    MetricFamily("weather_temperature_celsius", "gauge",
+                 "Air temperature in degrees Celsius", ("sensor",)),
+    MetricFamily("weather_humidity_ratio", "gauge",
+                 "Relative humidity as a ratio (0-1)", ("sensor",)),
+    MetricFamily("weather_pressure_pascals", "gauge",
+                 "Barometric pressure in pascals", ("sensor",)),
+    MetricFamily("weather_uv_index", "gauge",
+                 "UV index (unitless, VEML6075)", ()),
+    MetricFamily("weather_wind_vane_ratio", "gauge",
+                 "Wind vane ADC reading as a ratio of full scale (0-1, uncalibrated)", ()),
+    MetricFamily("weather_anemometer_pulses_total", "counter",
+                 "Anemometer pulses (rising and falling edges) since start", ()),
+    MetricFamily("weather_sensor_up", "gauge",
+                 "1 if the last read of every value of the sensor succeeded, 0 if not",
+                 ("sensor",)),
+    MetricFamily("weather_sensor_last_success_timestamp_seconds", "gauge",
+                 "Unix time in seconds of the sensor's last successful read "
+                 "(NaN before the first)", ("sensor",)),
+    MetricFamily("weather_exporter_info", "info",
+                 "Exporter version and Python version", ()),
+)
+
+_FAMILY_LABELS = {family.name: family.labels for family in METRICS}
+_FAMILY_CLASSES = {"gauge": Gauge, "counter": Counter, "info": Info}
+# prometheus_client appends these itself, so a family is registered without them.
+_EXPOSED_SUFFIXES = {"counter": "_total", "info": "_info"}
+
+
+class Families(dict):
+    """{exposed name: metric} for every METRICS family, plus the registry they live in."""
+
+    def __init__(self, registry):
+        super().__init__()
+        self.registry = registry
+
+
+def create_families(registry=REGISTRY):
+    """Create every METRICS family in `registry`, in table order, and set the info."""
+    # Without this every Counter also exposes a `<name>_created` gauge, a name outside the
+    # contract. It is a process-wide prometheus_client setting and calling it twice is fine.
+    disable_created_metrics()
+    families = Families(registry)
+    for family in METRICS:
+        base = family.name.removesuffix(_EXPOSED_SUFFIXES.get(family.kind, ""))
+        families[family.name] = _FAMILY_CLASSES[family.kind](
+            base, family.help, family.labels, registry=registry)
+    families["weather_exporter_info"].info(
+        {"version": __version__, "python": platform.python_version()})
+    return families
+
+
+def series(families, name, sensor):
+    """The child of family `name` for `sensor`, or the family itself if it has no
+    `sensor` label (weather_uv_index, weather_wind_vane_ratio). Returns (metric, the
+    series name for log lines)."""
+    family = families[name]
+    if "sensor" in _FAMILY_LABELS[name]:
+        return family.labels(sensor=sensor), f'{name}{{sensor="{sensor}"}}'
+    return family, name
 
 
 def load_http_config(environ):
@@ -99,27 +182,11 @@ def load_hardware():
     )
 
 
-class FastWriteCounter:
-    """Lock-free-on-writes counter relying on itertools.count()'s atomicity under the GIL."""
-
-    def __init__(self):
-        self._number_of_read = 0
-        self._counter = itertools.count()
-        self._read_lock = threading.Lock()
-
-    def increment(self):
-        next(self._counter)
-
-    def value(self):
-        with self._read_lock:
-            value = next(self._counter) - self._number_of_read
-            self._number_of_read += 1
-        return value
-
-
-def safe_gauge(name, documentation, read_fn, registry=REGISTRY):
-    """Register a Gauge whose value comes from read_fn, without letting a failing
-    sensor read raise inside prometheus_client's collection and break the whole scrape.
+def safe_gauge(gauge, name, read_fn, on_result=None):
+    """Make `gauge` (a Gauge or a labelled child) report read_fn() on every collection,
+    without letting a failing sensor read raise inside prometheus_client's collection and
+    break the whole scrape. A failed read reports NaN. `name` is the series name for log
+    lines; `on_result(ok)`, if given, is called with the outcome of every read.
 
     A read that keeps failing logs one WARNING (with traceback) when it starts failing and
     one INFO line when it recovers, however many scrapes hit it in between: scrapes run on
@@ -137,6 +204,8 @@ def safe_gauge(name, documentation, read_fn, registry=REGISTRY):
         try:
             value = read_fn()
         except Exception:
+            if on_result is not None:
+                on_result(False)
             with state_lock:
                 if not failing:
                     failing = True
@@ -145,36 +214,61 @@ def safe_gauge(name, documentation, read_fn, registry=REGISTRY):
                     return float("nan")
             log.debug("metric %s read still failing", name)
             return float("nan")
+        if on_result is not None:
+            on_result(True)
         with state_lock:
             if failing:
                 failing = False
                 log.info("metric %s recovered", name)
         return value
 
-    Gauge(name, documentation, registry=registry).set_function(wrapped)
+    gauge.set_function(wrapped)
 
 
-# Each physical device is one unit of failure: its gauges, as (name, HELP, read(device)),
-# are registered against the live device, or as NaN when the device can't be built.
-UV_GAUGES = (
-    ("uv_sample_time", "VEML6075 configured integration time in milliseconds",
-     lambda veml: veml.integration_time),
-    ("uva_count", "VEML6075 compensated UVA reading in counts", lambda veml: veml.uva),
-    ("uvb_count", "VEML6075 compensated UVB reading in counts", lambda veml: veml.uvb),
-    ("uv_index", "UV index (VEML6075)", lambda veml: veml.uv_index),
-)
+class SensorHealth:
+    """One sensor's read outcomes, behind its weather_sensor_up and
+    weather_sensor_last_success_timestamp_seconds series. Each value's read records its
+    outcome; the sensor is up only while the last read of every one of its values
+    succeeded (so one failing value, say humidity, marks it down), and its last success is
+    the last time that was true. A sensor that never read, or could not be built, is down
+    with a NaN last success."""
 
-BME280_GAUGES = (
-    ("temperature_bme280", "Temperature in degrees Celsius (BME280)",
-     lambda bme280: bme280.temperature),
-    ("pressure_bme280", "Barometric pressure in hPa (BME280)", lambda bme280: bme280.pressure),
-    ("humidity_bme280", "Relative humidity in percent (BME280)", lambda bme280: bme280.humidity),
-)
+    def __init__(self, values, wall=time.time):
+        self._values = tuple(values)
+        self._ok = {}
+        self._last_success_unix = None
+        self._lock = threading.Lock()
+        self._wall = wall
 
-BMP3XX_GAUGES = (
-    ("temperature_3xx", "Temperature in degrees Celsius (BMP3xx)", lambda bmp: bmp.temperature),
-    ("pressure_3xx", "Barometric pressure in hPa (BMP3xx)", lambda bmp: bmp.pressure),
-)
+    def recorder(self, value):
+        return functools.partial(self.record, value)
+
+    def record(self, value, ok):
+        with self._lock:
+            self._ok[value] = ok
+            if ok and self._all_ok():
+                self._last_success_unix = self._wall()
+
+    def _all_ok(self):
+        return all(self._ok.get(value, False) for value in self._values)
+
+    def up(self):
+        with self._lock:
+            return 1.0 if self._all_ok() else 0.0
+
+    def last_success_unix(self):
+        with self._lock:
+            last = self._last_success_unix
+        return float("nan") if last is None else last
+
+
+def register_health(families, sensor, up, last_success_unix):
+    """Export `up()` and `last_success_unix()` as the sensor's weather_sensor_up and
+    weather_sensor_last_success_timestamp_seconds series."""
+    families["weather_sensor_up"].labels(sensor=sensor).set_function(up)
+    families["weather_sensor_last_success_timestamp_seconds"].labels(
+        sensor=sensor).set_function(last_success_unix)
+
 
 def vane_fraction(raw16):
     """The vane's ADC reading (AnalogIn.value, 16-bit scaled) as a fraction of
@@ -182,54 +276,55 @@ def vane_fraction(raw16):
     return raw16 / WIND_VANE_FULL_SCALE
 
 
-def vane_position(fraction):
-    """Linear, uncalibrated position on a 0-WIND_DIRECTION_STEPS scale. A calibration
-    table lookup can replace this later without touching the other conversions."""
-    return fraction * WIND_DIRECTION_STEPS
-
-
-def vane_volts(fraction, reference_voltage):
-    return fraction * reference_voltage
-
-
-WIND_VANE_GAUGES = (
-    ("rose_direction", "Wind vane position on a linear 0-96 scale (uncalibrated)",
-     lambda vane: vane_position(vane_fraction(vane.value))),
-    ("rose_power_percentage", "Wind vane ADC reading as a fraction of full scale (0-1)",
-     lambda vane: vane_fraction(vane.value)),
-    ("rose_power", "Wind vane ADC reading in volts",
-     lambda vane: vane_volts(vane_fraction(vane.value), vane.reference_voltage)),
-)
-
-ANEMOMETER_GAUGES = (
-    ("anemometer_rotations", "Anemometer rotations since start, fractional (pulses / 40)",
-     lambda counter: counter.value() / PULSES_PER_ROTATION),
-    ("anemometer_activation", "Anemometer pulses (rising and falling edges) since start",
-     lambda counter: counter.value()),
-)
+# Each I2C device is one unit of failure and one `sensor` label value. Its values, as
+# (family, read(device)), are registered against the live device, or as NaN when the
+# device can't be built. Units are converted here, not in PromQL: the drivers report
+# humidity in percent and pressure in hPa.
+SENSOR_READINGS = {
+    "veml6075": (
+        ("weather_uv_index", lambda veml: veml.uv_index),
+    ),
+    "bme280": (
+        ("weather_temperature_celsius", lambda bme280: bme280.temperature),
+        ("weather_humidity_ratio", lambda bme280: bme280.humidity / 100),
+        ("weather_pressure_pascals", lambda bme280: bme280.pressure * 100),
+    ),
+    "bmp3xx": (
+        ("weather_temperature_celsius", lambda bmp: bmp.temperature),
+        ("weather_pressure_pascals", lambda bmp: bmp.pressure * 100),
+    ),
+    "pcf8591": (
+        ("weather_wind_vane_ratio", lambda vane: vane_fraction(vane.value)),
+    ),
+}
 
 
 def _report_nan():
     return float("nan")
 
 
-def start_sensor(name, build, gauges, registry=REGISTRY):
-    """Build one device with `build()` and register its gauges.
+def start_sensor(sensor, build, readings, families):
+    """Build one device with `build()` and register its readings and health series.
 
-    If building it fails (missing device, wrong address, bus error, GPIO refusing edge
-    detection), log one ERROR naming the unit and register its gauges as a constant NaN,
-    which never raises or logs on a scrape, so every other sensor keeps working. Returns
-    the device, or None when it is unavailable. There is no retry: a reseated sensor comes
-    back on the next restart."""
+    If building it fails (missing device, wrong address, bus error), log one ERROR naming
+    the sensor and register its readings as a constant NaN, which never raises or logs on a
+    scrape, so every other sensor keeps working; its weather_sensor_up is 0. Returns the
+    device, or None when it is unavailable. There is no retry: a reseated sensor comes back
+    on the next restart."""
+    health = SensorHealth(family for family, _ in readings)
+    register_health(families, sensor, health.up, health.last_success_unix)
     try:
         device = build()
     except Exception:
-        log.exception("sensor %s unavailable at start-up; its metrics report NaN", name)
-        for metric, documentation, _ in gauges:
-            Gauge(metric, documentation, registry=registry).set_function(_report_nan)
+        log.exception("sensor %s unavailable at start-up; its metrics report NaN", sensor)
+        for family, _ in readings:
+            metric, _ = series(families, family, sensor)
+            metric.set_function(_report_nan)
         return None
-    for metric, documentation, read in gauges:
-        safe_gauge(metric, documentation, functools.partial(read, device), registry=registry)
+    for family, read in readings:
+        metric, name = series(families, family, sensor)
+        safe_gauge(metric, name, functools.partial(read, device),
+                   on_result=health.recorder(family))
     return device
 
 
@@ -269,26 +364,48 @@ def build_wind_vane(hw, i2c):
     return hw.AnalogIn(pcf, getattr(hw.pcf8591, WIND_VANE_ADC_CHANNEL))
 
 
-def setup_anemometer(gpio, counter):
+def setup_anemometer(gpio, pulses):
+    """Count every anemometer edge on the `pulses` Counter; the callback runs on the GPIO
+    library's event thread and Counter.inc() is thread-safe."""
     gpio.setup(ANEMOMETER_PIN, gpio.IN, pull_up_down=gpio.PUD_UP)
-    gpio.add_event_detect(ANEMOMETER_PIN, gpio.BOTH, callback=lambda _: counter.increment())
-    return counter
+    gpio.add_event_detect(ANEMOMETER_PIN, gpio.BOTH, callback=lambda _channel: pulses.inc())
+    return pulses
 
 
-def start_sensors(hw, gpio, registry=REGISTRY):
-    """Build every GPIO and I2C sensor and register its gauges; one failing at start-up
-    only takes down its own gauges. `gpio.setmode` must already have been called.
-    Returns {unit name: device or None}."""
+def start_anemometer(gpio, families):
+    """Set up anemometer edge counting, or, if the GPIO library refuses, log one ERROR and
+    unregister weather_anemometer_pulses_total: an absent series says "unknown", where a
+    counter stuck at 0 would read as a calm day. Returns the Counter or None."""
+    pulses = families["weather_anemometer_pulses_total"]
+    try:
+        return setup_anemometer(gpio, pulses)
+    except Exception:
+        log.exception("sensor anemometer unavailable at start-up; "
+                      "weather_anemometer_pulses_total is not exported")
+        families.registry.unregister(pulses)
+        return None
+
+
+I2C_BUILDERS = {
+    "veml6075": build_veml6075,
+    "bme280": build_bme280,
+    "bmp3xx": build_bmp3xx,
+    "pcf8591": build_wind_vane,
+}
+
+
+def start_sensors(hw, gpio, families):
+    """Build every I2C sensor and the anemometer and register their series in `families`
+    (from create_families()); one failing at start-up only takes down its own series.
+    `gpio.setmode` must already have been called. Returns {unit name: device or None}."""
     i2c = build_i2c(hw)
-    units = (
-        ("veml6075", lambda: build_veml6075(hw, i2c), UV_GAUGES),
-        ("bme280", lambda: build_bme280(hw, i2c), BME280_GAUGES),
-        ("bmp3xx", lambda: build_bmp3xx(hw, i2c), BMP3XX_GAUGES),
-        ("wind_vane", lambda: build_wind_vane(hw, i2c), WIND_VANE_GAUGES),
-        ("anemometer", lambda: setup_anemometer(gpio, FastWriteCounter()), ANEMOMETER_GAUGES),
-    )
-    return {name: start_sensor(name, build, gauges, registry=registry)
-            for name, build, gauges in units}
+    units = {
+        sensor: start_sensor(sensor, functools.partial(I2C_BUILDERS[sensor], hw, i2c),
+                             readings, families)
+        for sensor, readings in SENSOR_READINGS.items()
+    }
+    units["anemometer"] = start_anemometer(gpio, families)
+    return units
 
 
 def find_dht_iio_device(devices_dir=IIO_DEVICES_DIR):
@@ -348,45 +465,50 @@ def poll_dht_once(read_fn, state, monotonic=time.monotonic, wall=time.time):
     return True
 
 
-def register_dht_metrics(state, registry=REGISTRY, monotonic=time.monotonic):
-    """Export the DHT22 reading as NaN until the first good read and whenever the last good
-    read is older than DHT_STALE_AFTER_SECONDS. Staleness is judged at collection time, so a
-    poll thread stuck inside a read still turns the gauges to NaN.
+def register_dht_metrics(state, families, monotonic=time.monotonic):
+    """Export the DHT22 reading as the `sensor="dht22"` series of the shared families: NaN
+    until the first good read and whenever the last good read is older than
+    DHT_STALE_AFTER_SECONDS, and weather_sensor_up 1 only while it is fresh. Staleness is
+    judged at collection time, so a poll thread stuck inside a read still turns the gauges
+    to NaN.
 
-    Each gauge takes its own snapshot, so within one scrape temperature, humidity and the
+    Each series takes its own snapshot, so within one scrape temperature, humidity and the
     timestamp can come from adjacent polls; each value on its own is always consistent."""
 
-    def fresh(attribute):
-        def read():
-            with state.lock:
-                last = state.last_success_monotonic
-                value = getattr(state, attribute)
-            if last is None or monotonic() - last > DHT_STALE_AFTER_SECONDS:
-                return float("nan")
-            return value
+    def is_fresh(last):
+        return last is not None and monotonic() - last <= DHT_STALE_AFTER_SECONDS
 
-        return read
+    def fresh(read):
+        def value():
+            with state.lock:
+                if not is_fresh(state.last_success_monotonic):
+                    return float("nan")
+                return read(state)
+
+        return value
+
+    def up():
+        with state.lock:
+            return 1.0 if is_fresh(state.last_success_monotonic) else 0.0
 
     def last_success_unix():
         with state.lock:
             last = state.last_success_unix
         return float("nan") if last is None else last
 
-    Gauge("temperature", "Temperature in degrees Celsius (DHT22)",
-          registry=registry).set_function(fresh("temperature"))
-    Gauge("humidity", "Relative humidity in percent (DHT22)",
-          registry=registry).set_function(fresh("humidity"))
-    Gauge("weather_sensor_last_success_timestamp_seconds",
-          "Unix time of the sensor's last successful read", ["sensor"],
-          registry=registry).labels(sensor="dht22").set_function(last_success_unix)
+    families["weather_temperature_celsius"].labels(sensor="dht22").set_function(
+        fresh(lambda s: s.temperature))
+    families["weather_humidity_ratio"].labels(sensor="dht22").set_function(
+        fresh(lambda s: s.humidity / 100))
+    register_health(families, "dht22", up, last_success_unix)
 
 
-def start_dht_poller(stop, registry=REGISTRY, read_fn=read_dht):
-    """Register the DHT22 gauges and start their poll loop on a daemon thread that ends
+def start_dht_poller(stop, families, read_fn=read_dht):
+    """Register the DHT22 series and start their poll loop on a daemon thread that ends
     when `stop` is set. Both get the same DhtState, so what the loop reads is what scrapes
     see. Returns (state, thread)."""
     state = DhtState()
-    register_dht_metrics(state, registry=registry)
+    register_dht_metrics(state, families)
     thread = threading.Thread(target=scrape_dht_metrics, args=(state, read_fn, stop),
                               name="dht", daemon=True)
     thread.start()
@@ -471,10 +593,11 @@ def main():
     stop = threading.Event()
     dht_thread = None
     try:
-        start_sensors(hw, gpio)
+        families = create_families()
+        start_sensors(hw, gpio, families)
 
-        _, dht_thread = start_dht_poller(stop)
-        # Open /metrics only once every gauge is registered, so the first scrape already
+        _, dht_thread = start_dht_poller(stop, families)
+        # Open /metrics only once every series is registered, so the first scrape already
         # sees the full set.
         start_http_server(port, addr=addr)
         log.info("metrics server listening on %s:%d", addr, port)

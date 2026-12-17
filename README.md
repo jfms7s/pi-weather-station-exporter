@@ -1,5 +1,37 @@
 # pi-weather-station-exporter
 
+## Metrics
+
+The metric contract, v1. `Weather_Station.py` creates every family from the same table
+(`METRICS`) and `tests/test_metric_names.py` pins the names, so this list is what a
+dashboard or scrape job can rely on. A rename is a breaking change (`feat!:`).
+
+| Family | Type | Unit / range | Labels | Source |
+|---|---|---|---|---|
+| `weather_temperature_celsius` | gauge | °C | `sensor` = `bme280`, `bmp3xx`, `dht22` | BME280, BMP3xx, DHT22 |
+| `weather_humidity_ratio` | gauge | 0–1 | `sensor` = `bme280`, `dht22` | BME280, DHT22 |
+| `weather_pressure_pascals` | gauge | Pa | `sensor` = `bme280`, `bmp3xx` | BME280, BMP3xx |
+| `weather_uv_index` | gauge | UV index (unitless) | none | VEML6075 |
+| `weather_wind_vane_ratio` | gauge | 0–1 of ADC full scale, uncalibrated | none | PCF8591 channel A0 |
+| `weather_anemometer_pulses_total` | counter | edges (rising + falling) | none | GPIO 17 |
+| `weather_sensor_up` | gauge | 1 last read ok, 0 failed | `sensor` = `bme280`, `bmp3xx`, `dht22`, `veml6075`, `pcf8591` | every read sensor |
+| `weather_sensor_last_success_timestamp_seconds` | gauge | Unix seconds, NaN before the first success | `sensor` as above | every read sensor |
+| `weather_exporter_info` | info | — | `version`, `python` | the exporter |
+
+- A failed read reports `NaN` for that value and `weather_sensor_up{sensor} 0`. A sensor
+  that could not be set up at start-up reports `NaN` and `up` 0 until the next restart.
+- A sensor is up only while the last read of **every** one of its values succeeded, so
+  one failing value (say BME280 humidity) marks the whole sensor down. The I²C sensors are
+  read during the scrape, so `up` describes that same scrape. The DHT22 is polled every
+  15 s; it is up while its last good read is at most 75 s old, and its values are `NaN`
+  after that.
+- If edge detection on the anemometer pin cannot be set up at start-up,
+  `weather_anemometer_pulses_total` is not exported at all (absent, rather than a counter
+  stuck at 0 that would look like a calm day).
+- Rotations are not exported: with the unverified 40 edges per rotation
+  (`PULSES_PER_ROTATION`), rotations per second are
+  `rate(weather_anemometer_pulses_total[5m]) / 40`.
+
 ## Install
 
 Python 3.11 or newer, on the Pi, as the unprivileged user that will run the exporter.

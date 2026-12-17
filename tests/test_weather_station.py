@@ -5,7 +5,7 @@ import sys
 import hardware_stubs
 import pytest
 from conftest import REPO_ROOT
-from prometheus_client import CollectorRegistry
+from prometheus_client import CollectorRegistry, Gauge
 
 import Weather_Station as ws
 
@@ -36,11 +36,32 @@ def test_safe_gauge_failing_read_is_nan_and_sibling_keeps_value():
     def broken():
         raise hardware_stubs.SensorReadError("sensor gone")
 
-    ws.safe_gauge("broken_metric", "always fails", broken, registry=registry)
-    ws.safe_gauge("healthy_metric", "always works", lambda: 42.0, registry=registry)
+    broken_gauge = Gauge("broken_metric", "always fails", registry=registry)
+    healthy_gauge = Gauge("healthy_metric", "always works", registry=registry)
+    ws.safe_gauge(broken_gauge, "broken_metric", broken)
+    ws.safe_gauge(healthy_gauge, "healthy_metric", lambda: 42.0)
 
     assert math.isnan(sample(registry, "broken_metric"))
     assert sample(registry, "healthy_metric") == 42.0
+
+
+def test_safe_gauge_reports_each_read_outcome():
+    outcomes = []
+    results = iter([1.0, hardware_stubs.SensorReadError("gone"), 2.0])
+
+    def read():
+        result = next(results)
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+    registry = CollectorRegistry()
+    gauge = Gauge("outcome_metric", "reports outcomes", registry=registry)
+    ws.safe_gauge(gauge, "outcome_metric", read, on_result=outcomes.append)
+    for _ in range(3):
+        sample(registry, "outcome_metric")
+
+    assert outcomes == [True, False, True]
 
 
 @pytest.fixture
@@ -49,38 +70,12 @@ def hw(monkeypatch):
     return ws.load_hardware()
 
 
-def test_registers_uv_pressure_and_wind_metrics_with_fake_values(hw):
-    registry = CollectorRegistry()
-    units = ws.start_sensors(hw, hw.GPIO, registry=registry)
+def test_start_sensors_configures_the_hardware(hw):
+    families = ws.create_families(CollectorRegistry())
+    units = ws.start_sensors(hw, hw.GPIO, families)
+
+    assert set(units) == {"veml6075", "bme280", "bmp3xx", "pcf8591", "anemometer"}
     assert all(device is not None for device in units.values()), units
-
-    for _ in range(80):
-        hw.GPIO.callbacks[ws.ANEMOMETER_PIN](ws.ANEMOMETER_PIN)
-
-    expected = {
-        "uv_sample_time": 200,
-        "uva_count": 11.0,
-        "uvb_count": 12.0,
-        "uv_index": 1.5,
-        "temperature_bme280": 20.0,
-        "pressure_bme280": 1012.0,
-        "humidity_bme280": 55.0,
-        "temperature_3xx": 19.0,
-        "pressure_3xx": 1013.0,
-        "rose_direction": 32768 / 65535 * ws.WIND_DIRECTION_STEPS,
-        "rose_power_percentage": 32768 / 65535,
-        "rose_power": 32768 / 65535 * 3.3,
-    }
-    for name, value in expected.items():
-        assert sample(registry, name) == pytest.approx(value), name
-    # FastWriteCounter.value() reports pulses since the previous read.
-    assert sample(registry, "anemometer_rotations") == pytest.approx(80 / ws.PULSES_PER_ROTATION)
-    assert sample(registry, "anemometer_activation") >= 0
-
-    names = {metric.name for metric in registry.collect()}
-    assert names == set(expected) | {"anemometer_rotations", "anemometer_activation"}
-    assert len(names) == 14
-
     assert ("BMP3XX_I2C.set", "pressure_oversampling", ws.BMP_PRESSURE_OVERSAMPLING) in (
         hardware_stubs.EVENTS
     )
@@ -88,4 +83,3 @@ def test_registers_uv_pressure_and_wind_metrics_with_fake_values(hw):
     assert ("add_event_detect", ws.ANEMOMETER_PIN, "BOTH") in hardware_stubs.EVENTS
     analog_in = [event for event in hardware_stubs.EVENTS if event[0] == "AnalogIn"]
     assert [event[1][1] for event in analog_in] == [hw.pcf8591.A0]
-

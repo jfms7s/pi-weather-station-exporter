@@ -4,7 +4,7 @@ import sys
 import threading
 
 import hardware_stubs
-from prometheus_client import CollectorRegistry, generate_latest
+from prometheus_client import CollectorRegistry, Gauge, generate_latest
 
 import Weather_Station as ws
 
@@ -30,7 +30,8 @@ def test_failing_sensor_warns_on_first_failure_and_logs_recovery(caplog):
         raise hardware_stubs.SensorReadError("sensor gone")
 
     registry = CollectorRegistry()
-    ws.safe_gauge("flaky_metric", "fails, recovers, fails", read, registry=registry)
+    ws.safe_gauge(Gauge("flaky_metric", "fails, recovers, fails", registry=registry),
+                  "flaky_metric", read)
 
     with caplog.at_level(logging.DEBUG, logger="weather_station"):
         values = scrape_values(registry, "flaky_metric", 7)
@@ -53,7 +54,8 @@ def test_failing_gauge_is_nan_in_exposition_on_every_scrape():
         raise hardware_stubs.SensorReadError("sensor gone")
 
     registry = CollectorRegistry()
-    ws.safe_gauge("broken_metric", "always fails", broken, registry=registry)
+    ws.safe_gauge(Gauge("broken_metric", "always fails", registry=registry),
+                  "broken_metric", broken)
 
     for _ in range(3):
         assert b"broken_metric NaN" in generate_latest(registry)
@@ -77,7 +79,8 @@ def test_concurrent_scrapes_of_a_failing_sensor_warn_once(caplog):
                 raise hardware_stubs.SensorReadError("sensor gone")
 
             registry = CollectorRegistry()
-            ws.safe_gauge("racy_metric", "fails for everyone at once", read, registry=registry)
+            gauge = Gauge("racy_metric", "fails for everyone at once", registry=registry)
+            ws.safe_gauge(gauge, "racy_metric", read)
             with caplog.at_level(logging.DEBUG, logger="weather_station"):
                 workers = [
                     threading.Thread(target=lambda r=registry: list(r.collect()))
