@@ -57,6 +57,14 @@ DHT_POLL_INTERVAL_SECONDS = 15
 # After this long without a good read the DHT gauges report NaN instead of the last value.
 DHT_STALE_AFTER_SECONDS = 5 * DHT_POLL_INTERVAL_SECONDS
 
+# The I2C sensors are read once per period on one sampler thread; a /metrics request only
+# serialises the cached values and never touches the bus. 15 s gives two samples per 30 s
+# Prometheus scrape interval, the same as the DHT22.
+SAMPLE_PERIOD_SECONDS = 15
+# After this long without a completed sample (a sampler stuck inside a wedged I2C call),
+# a sensor's values report NaN and its weather_sensor_up 0.
+SAMPLE_STALE_AFTER_SECONDS = 5 * SAMPLE_PERIOD_SECONDS
+
 # I2C sensors (bus 1, board.SCL/board.SDA). VEML6075, PCF8591 and BME280 use their
 # drivers' default addresses.
 BMP3XX_I2C_ADDRESS = 0x76
@@ -76,9 +84,7 @@ class MetricFamily(NamedTuple):
 # The metric contract, v1. README "Metrics" has the same table and
 # tests/test_metric_names.py pins it; change a name, unit or label only in a `feat!:`
 # commit, since dashboards copy these names. Every family is created from this table in
-# create_families(), so a half-rename is impossible. The reading families come first: the
-# registry collects in registration order, so the reads a scrape makes are recorded before
-# weather_sensor_up and the last-success timestamps are collected in that same scrape.
+# create_families(), so a half-rename is impossible.
 METRICS = (
     MetricFamily("weather_temperature_celsius", "gauge",
                  "Air temperature in degrees Celsius", ("sensor",)),
@@ -182,84 +188,90 @@ def load_hardware():
     )
 
 
-def safe_gauge(gauge, name, read_fn, on_result=None):
-    """Make `gauge` (a Gauge or a labelled child) report read_fn() on every collection,
-    without letting a failing sensor read raise inside prometheus_client's collection and
-    break the whole scrape. A failed read reports NaN. `name` is the series name for log
-    lines; `on_result(ok)`, if given, is called with the outcome of every read.
+class SensorSampler:
+    """One live I2C device: the sampler thread reads each of its values once per cycle
+    with sample(), and scrapes only read the cached result.
 
-    A read that keeps failing logs one WARNING (with traceback) when it starts failing and
-    one INFO line when it recovers, however many scrapes hit it in between: scrapes run on
-    request threads, so per-request logging would let any client flood the journal. A
-    sensor that flaps between failing and working still logs on every transition; moving
-    reads out of the scrape (a sampler thread) is what bounds that.
+    A value whose read fails is NaN until a later cycle reads it again. The sensor is up
+    only while every value of its last cycle read fine (so one failing value, say
+    humidity, marks it down), and its last success is the end of the last such cycle.
+    Freshness is judged at collection time: if no cycle has completed for
+    SAMPLE_STALE_AFTER_SECONDS (the sampler is stuck in a wedged I2C call), every value
+    is NaN and the sensor is down.
 
-    State changes are logged while holding the lock, so the log order always matches the
-    order of the transitions (the last line says the state the gauge is in)."""
-    failing = False
-    state_lock = threading.Lock()
+    Logging is per sensor and per state change: one WARNING (with the first error's
+    traceback) when it starts failing, one INFO when it recovers, DEBUG in between. The
+    sampler runs at a fixed period whatever the request rate, so a flapping sensor logs at
+    most twice per cycle."""
 
-    def wrapped():
-        nonlocal failing
-        try:
-            value = read_fn()
-        except Exception:
-            if on_result is not None:
-                on_result(False)
-            with state_lock:
-                if not failing:
-                    failing = True
-                    log.warning("metric %s read failed; reporting NaN until it recovers",
-                                name, exc_info=True)
-                    return float("nan")
-            log.debug("metric %s read still failing", name)
-            return float("nan")
-        if on_result is not None:
-            on_result(True)
-        with state_lock:
-            if failing:
-                failing = False
-                log.info("metric %s recovered", name)
-        return value
-
-    gauge.set_function(wrapped)
-
-
-class SensorHealth:
-    """One sensor's read outcomes, behind its weather_sensor_up and
-    weather_sensor_last_success_timestamp_seconds series. Each value's read records its
-    outcome; the sensor is up only while the last read of every one of its values
-    succeeded (so one failing value, say humidity, marks it down), and its last success is
-    the last time that was true. A sensor that never read, or could not be built, is down
-    with a NaN last success."""
-
-    def __init__(self, values, wall=time.time):
-        self._values = tuple(values)
-        self._ok = {}
-        self._last_success_unix = None
-        self._lock = threading.Lock()
+    def __init__(self, sensor, device, readings, monotonic=time.monotonic, wall=time.time):
+        self.sensor = sensor
+        self.device = device
+        self.readings = tuple(readings)
+        self._monotonic = monotonic
         self._wall = wall
+        self._lock = threading.Lock()
+        self._values = {}
+        self._all_ok = False
+        self._sampled_monotonic = None
+        self._last_success_unix = None
+        self._failing = False  # touched only by the sampling thread
 
-    def recorder(self, value):
-        return functools.partial(self.record, value)
-
-    def record(self, value, ok):
+    def sample(self):
+        """Read every value once. Never raises: a failed read becomes NaN."""
+        values, errors = {}, []
+        for family, read in self.readings:
+            try:
+                values[family] = read(self.device)
+            except Exception as error:
+                values[family] = float("nan")
+                errors.append((family, error))
         with self._lock:
-            self._ok[value] = ok
-            if ok and self._all_ok():
+            self._values = values
+            self._all_ok = not errors
+            self._sampled_monotonic = self._monotonic()
+            if not errors:
                 self._last_success_unix = self._wall()
+        self._log_state(errors)
 
-    def _all_ok(self):
-        return all(self._ok.get(value, False) for value in self._values)
+    def _log_state(self, errors):
+        if errors and not self._failing:
+            self._failing = True
+            log.warning("sensor %s read failed (%s); reporting NaN until it recovers",
+                        self.sensor, ", ".join(family for family, _ in errors),
+                        exc_info=errors[0][1])
+        elif errors:
+            log.debug("sensor %s read still failing: %s", self.sensor, errors[0][1])
+        elif self._failing:
+            self._failing = False
+            log.info("sensor %s recovered", self.sensor)
+
+    def _fresh(self):
+        sampled = self._sampled_monotonic
+        return (sampled is not None
+                and self._monotonic() - sampled <= SAMPLE_STALE_AFTER_SECONDS)
+
+    def value(self, family):
+        with self._lock:
+            if not self._fresh():
+                return float("nan")
+            return self._values.get(family, float("nan"))
 
     def up(self):
         with self._lock:
-            return 1.0 if self._all_ok() else 0.0
+            return 1.0 if self._all_ok and self._fresh() else 0.0
 
     def last_success_unix(self):
         with self._lock:
             last = self._last_success_unix
         return float("nan") if last is None else last
+
+    def register(self, families):
+        """Export the cached values and the sensor's health series."""
+        for family, _ in self.readings:
+            metric, _ = series(families, family, self.sensor)
+            metric.set_function(functools.partial(self.value, family))
+        register_health(families, self.sensor, self.up, self.last_success_unix)
 
 
 def register_health(families, sensor, up, last_success_unix):
@@ -303,16 +315,19 @@ def _report_nan():
     return float("nan")
 
 
-def start_sensor(sensor, build, readings, families):
-    """Build one device with `build()` and register its readings and health series.
+def _report_zero():
+    return 0.0
 
-    If building it fails (missing device, wrong address, bus error), log one ERROR naming
-    the sensor and register its readings as a constant NaN, which never raises or logs on a
-    scrape, so every other sensor keeps working; its weather_sensor_up is 0. Returns the
-    device, or None when it is unavailable. There is no retry: a reseated sensor comes back
-    on the next restart."""
-    health = SensorHealth(family for family, _ in readings)
-    register_health(families, sensor, health.up, health.last_success_unix)
+
+def start_sensor(sensor, build, readings, families):
+    """Build one device with `build()`, take its first sample and register its series.
+
+    The first sample is taken here, before the sampler thread starts, so the first scrape
+    already has values. If building fails (missing device, wrong address, bus error), log
+    one ERROR naming the sensor and register its values as a constant NaN and its
+    weather_sensor_up as 0, which never raise or log on a scrape, so every other sensor
+    keeps working. Returns the SensorSampler, or None when the device is unavailable.
+    There is no retry: a reseated sensor comes back on the next restart."""
     try:
         device = build()
     except Exception:
@@ -320,12 +335,12 @@ def start_sensor(sensor, build, readings, families):
         for family, _ in readings:
             metric, _ = series(families, family, sensor)
             metric.set_function(_report_nan)
+        register_health(families, sensor, _report_zero, _report_nan)
         return None
-    for family, read in readings:
-        metric, name = series(families, family, sensor)
-        safe_gauge(metric, name, functools.partial(read, device),
-                   on_result=health.recorder(family))
-    return device
+    sampler = SensorSampler(sensor, device, readings)
+    sampler.sample()
+    sampler.register(families)
+    return sampler
 
 
 def build_i2c(hw):
@@ -397,15 +412,39 @@ I2C_BUILDERS = {
 def start_sensors(hw, gpio, families):
     """Build every I2C sensor and the anemometer and register their series in `families`
     (from create_families()); one failing at start-up only takes down its own series.
-    `gpio.setmode` must already have been called. Returns {unit name: device or None}."""
+    `gpio.setmode` must already have been called. Returns {I2C sensor: SensorSampler or
+    None}; the anemometer counts edges on its own and needs no sampling."""
     i2c = build_i2c(hw)
-    units = {
+    samplers = {
         sensor: start_sensor(sensor, functools.partial(I2C_BUILDERS[sensor], hw, i2c),
                              readings, families)
         for sensor, readings in SENSOR_READINGS.items()
     }
-    units["anemometer"] = start_anemometer(gpio, families)
-    return units
+    start_anemometer(gpio, families)
+    return samplers
+
+
+def sample_all(samplers):
+    for sampler in samplers:
+        sampler.sample()
+
+
+def run_sampler(samplers, stop, period=SAMPLE_PERIOD_SECONDS):
+    """Sample every live I2C sensor once per `period` until `stop` is set. The first
+    sample was already taken at start-up, so the loop waits first."""
+    while not stop.wait(period):
+        sample_all(samplers)
+
+
+def start_sampler(samplers, stop):
+    """Start the I2C sampler loop on a daemon thread that ends when `stop` is set. It is
+    one thread for all I2C sensors, so they never contend for the bus; the DHT22 keeps its
+    own thread, so a stuck DHT read cannot stall the I2C sensors (or the reverse)."""
+    live = [sampler for sampler in samplers.values() if sampler is not None]
+    thread = threading.Thread(target=run_sampler, args=(live, stop), name="sampler",
+                              daemon=True)
+    thread.start()
+    return thread
 
 
 def find_dht_iio_device(devices_dir=IIO_DEVICES_DIR):
@@ -549,8 +588,8 @@ def scrape_dht_metrics(state, read_fn, stop):
         stop.wait(DHT_POLL_INTERVAL_SECONDS)
 
 
-# How long shutdown waits for the DHT thread to finish a read in progress; it is a daemon
-# thread, so the process exits even if a read is stuck.
+# How long shutdown waits for each poll thread (DHT22, I2C sampler) to finish a read in
+# progress; they are daemon threads, so the process exits even if a read is stuck.
 SHUTDOWN_JOIN_SECONDS = 2
 
 
@@ -591,12 +630,14 @@ def main():
     request = StopRequest()
     install_stop_handlers(request)
     stop = threading.Event()
-    dht_thread = None
+    threads = []
     try:
         families = create_families()
-        start_sensors(hw, gpio, families)
+        samplers = start_sensors(hw, gpio, families)
+        threads.append(start_sampler(samplers, stop))
 
         _, dht_thread = start_dht_poller(stop, families)
+        threads.append(dht_thread)
         # Open /metrics only once every series is registered, so the first scrape already
         # sees the full set.
         start_http_server(port, addr=addr)
@@ -606,8 +647,8 @@ def main():
         log.info("stop requested, shutting down")
     finally:
         stop.set()
-        if dht_thread is not None:
-            dht_thread.join(SHUTDOWN_JOIN_SECONDS)
+        for thread in threads:
+            thread.join(SHUTDOWN_JOIN_SECONDS)
         gpio.cleanup()
         log.info("stopped")
 

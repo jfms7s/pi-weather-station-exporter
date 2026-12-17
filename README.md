@@ -20,11 +20,14 @@ dashboard or scrape job can rely on. A rename is a breaking change (`feat!:`).
 
 - A failed read reports `NaN` for that value and `weather_sensor_up{sensor} 0`. A sensor
   that could not be set up at start-up reports `NaN` and `up` 0 until the next restart.
+- Sensors are read in the background, never during a scrape: the I²C sensors once every
+  15 s on one sampler thread (`SAMPLE_PERIOD_SECONDS`, each value read once), the DHT22
+  every 15 s on its own thread. A scrape only returns the cached values, so values are up
+  to 15 s old and the scrape rate does not change how often the bus is used.
 - A sensor is up only while the last read of **every** one of its values succeeded, so
-  one failing value (say BME280 humidity) marks the whole sensor down. The I²C sensors are
-  read during the scrape, so `up` describes that same scrape. The DHT22 is polled every
-  15 s; it is up while its last good read is at most 75 s old, and its values are `NaN`
-  after that.
+  one failing value (say BME280 humidity) marks the whole sensor down. If a sensor has had
+  no completed read for 75 s (for example the sampler is stuck in a hung I²C call), its
+  values turn `NaN` and its `up` 0; for the DHT22, 75 s after its last good read.
 - If edge detection on the anemometer pin cannot be set up at start-up,
   `weather_anemometer_pulses_total` is not exported at all (absent, rather than a counter
   stuck at 0 that would look like a calm day).
