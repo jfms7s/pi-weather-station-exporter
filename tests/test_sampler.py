@@ -250,3 +250,17 @@ def test_start_sampler_skips_sensors_unavailable_at_start_up(monkeypatch, hw):
 
     assert samplers["veml6075"] is None
     assert not thread.is_alive()
+
+
+def test_a_bug_in_one_sampler_cycle_is_logged_and_skips_no_other_sensor(hw, caplog):
+    registry, samplers = start(hw)
+    samplers["bme280"].sample = lambda: (_ for _ in ()).throw(RuntimeError("bug"))
+    samplers["veml6075"].device.raise_on_read.add("uv_index")
+
+    with caplog.at_level(logging.DEBUG, logger="weather_station"):
+        ws.sample_all(samplers.values())
+
+    errors = [r for r in caplog.records if r.levelno == logging.ERROR]
+    assert len(errors) == 1
+    assert "bme280" in errors[0].getMessage()
+    assert math.isnan(value(registry, "weather_uv_index"))  # sampled after the bug

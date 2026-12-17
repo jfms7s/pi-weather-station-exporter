@@ -202,7 +202,11 @@ class SensorSampler:
     Logging is per sensor and per state change: one WARNING (with the first error's
     traceback) when it starts failing, one INFO when it recovers, DEBUG in between. The
     sampler runs at a fixed period whatever the request rate, so a flapping sensor logs at
-    most twice per cycle."""
+    most twice per cycle.
+
+    Each series takes its own snapshot of the cache, so within one scrape two values of the
+    same sensor (or a value and `up`) can come from adjacent cycles; each value on its own
+    is always consistent."""
 
     def __init__(self, sensor, device, readings, monotonic=time.monotonic, wall=time.time):
         self.sensor = sensor
@@ -425,8 +429,14 @@ def start_sensors(hw, gpio, families):
 
 
 def sample_all(samplers):
+    """Run one cycle. sample() catches read errors itself; this guard only keeps an
+    unexpected bug in one sensor's cycle from skipping the others or ending the sampler
+    thread (which would leave every I2C value to go stale)."""
     for sampler in samplers:
-        sampler.sample()
+        try:
+            sampler.sample()
+        except Exception:
+            log.exception("sampler cycle for sensor %s failed", sampler.sensor)
 
 
 def run_sampler(samplers, stop, period=SAMPLE_PERIOD_SECONDS):
