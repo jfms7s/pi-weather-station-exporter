@@ -29,6 +29,11 @@ log = logging.getLogger("weather_station")
 HTTP_BIND = "0.0.0.0"
 HTTP_PORT = 8705
 
+# Log level, overridable with WEATHER_LOG_LEVEL (one of these names, any case).
+LOG_LEVEL = "INFO"
+LOG_LEVELS = {"DEBUG": logging.DEBUG, "INFO": logging.INFO, "WARNING": logging.WARNING,
+              "ERROR": logging.ERROR}
+
 # Hardware wiring: README "Hardware wiring" lists these; keep the two in step.
 
 # Anemometer: pulse input on a GPIO pin (BCM numbering), internal pull-up, both edges
@@ -162,6 +167,18 @@ def load_http_config(environ):
     if port is None or not 0 <= port <= 65535:
         raise SystemExit(f"WEATHER_PORT must be an integer from 0 to 65535, got {raw_port!r}")
     return addr, port
+
+
+def load_log_level(environ):
+    """Return the logging level from WEATHER_LOG_LEVEL in `environ` (DEBUG, INFO, WARNING
+    or ERROR, any case), defaulting to LOG_LEVEL. Any other value stops start-up with a
+    message naming the variable."""
+    raw = environ.get("WEATHER_LOG_LEVEL", "").strip()
+    level = LOG_LEVELS.get((raw or LOG_LEVEL).upper())
+    if level is None:
+        raise SystemExit(
+            f"WEATHER_LOG_LEVEL must be one of {', '.join(LOG_LEVELS)}, got {raw!r}")
+    return level
 
 
 def load_hardware():
@@ -628,7 +645,8 @@ def install_stop_handlers(request):
 
 
 def main():
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    logging.basicConfig(level=load_log_level(os.environ),
+                        format="%(asctime)s %(levelname)s %(message)s")
     addr, port = load_http_config(os.environ)
     hw = load_hardware()
     gpio = hw.GPIO
