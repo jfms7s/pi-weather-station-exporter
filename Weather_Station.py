@@ -48,9 +48,8 @@ PULSES_PER_ROTATION = 40
 WIND_VANE_ADC_CHANNEL = "A0"
 # The divisor weather_wind_vane_ratio uses. adafruit_pcf8591's AnalogIn.value is the 8-bit
 # reading shifted left by 8 (analog_in.py:70 in 1.0.25), so it tops out at 255 << 8 =
-# 65280 and a full-scale reading gives 0.996, not 1.0. Kept at 65535 until the scale fix
-# lands (issue note review-wind-vane-scale-and-duplicated-conversion).
-WIND_VANE_FULL_SCALE = 65535
+# 65280. Dividing by that, not 2**16 - 1, makes a full-scale reading exactly 1.0.
+WIND_VANE_FULL_SCALE = 255 << 8
 
 # DHT22: read through the kernel's `dht11` IIO driver (it handles the DHT22 too),
 # enabled on the Pi with `dtoverlay=dht11,gpiopin=19` (README: DHT22). The kernel does the

@@ -44,7 +44,7 @@ def test_fake_readings_are_exported_in_base_units(hw):
     assert value(registry, "weather_pressure_pascals", sensor="bme280") == pytest.approx(101200.0)
     assert value(registry, "weather_pressure_pascals", sensor="bmp3xx") == pytest.approx(101300.0)
     assert value(registry, "weather_uv_index") == 1.5
-    assert value(registry, "weather_wind_vane_ratio") == 32768 / ws.WIND_VANE_FULL_SCALE
+    assert value(registry, "weather_wind_vane_ratio") == pytest.approx(128 / 255)
 
 
 def test_failing_bme280_read_is_nan_and_down_while_bmp3xx_stays_up(hw):
