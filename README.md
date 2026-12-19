@@ -112,7 +112,8 @@ it is a plain `Type=simple` service. What the unit needs:
 
 - `User=` the unprivileged user from [Install](#install), in the `gpio` and `i2c` groups.
   Never run it as root or with `sudo`.
-- `ExecStart=<checkout>/.venv/bin/python Weather_Station.py`.
+- `ExecStart=<checkout>/.venv/bin/python <checkout>/Weather_Station.py` (absolute paths,
+  since the working directory need not be the checkout).
 - `WorkingDirectory=` a directory that user can write to: `lgpio` creates a notification
   pipe in the current directory (see [GPIO library](#gpio-library-rpi-lgpio)).
 - `Environment=` lines for anything in [Configuration](#configuration) that differs from
@@ -120,6 +121,59 @@ it is a plain `Type=simple` service. What the unit needs:
 - `systemctl stop` sends SIGTERM. The exporter stops within a few seconds (it waits at
   most 2 s for each poll thread to finish a read in progress) and releases the GPIO pins,
   so the default `KillSignal=` and `TimeoutStopSec=` are fine.
+
+### The sample unit
+
+[`weather-station.service`](weather-station.service) is a hardened sample unit that
+expects the checkout at `/opt/weather-station`, owned by a system user `weather`. It is
+not verified on hardware. To use it:
+
+1. Create the user, in the `i2c` and `gpio` groups, with no login shell:
+
+   ```sh
+   sudo useradd --system --home-dir /opt/weather-station --shell /usr/sbin/nologin \
+     --groups i2c,gpio weather
+   ```
+
+2. Clone into `/opt/weather-station`, owned by `weather`, and install as that user, never
+   as root ([Install](#install) steps 6 and 7, run with `sudo -u weather`):
+
+   ```sh
+   sudo install -d -o weather -g weather /opt/weather-station
+   sudo -u weather git clone https://github.com/jfms7s/pi-weather-station-exporter.git \
+     /opt/weather-station
+   cd /opt/weather-station && sudo -u weather make install
+   ```
+
+3. Install and start the unit, then check it:
+
+   ```sh
+   sudo cp /opt/weather-station/weather-station.service /etc/systemd/system/
+   sudo systemctl daemon-reload
+   sudo systemctl enable --now weather-station
+   systemctl status weather-station
+   ```
+
+4. Cap the journal, so a failing sensor cannot fill the SD card: set `SystemMaxUse=`
+   (the same setting as in `/etc/systemd/journald.conf`, here as a drop-in; use
+   `RuntimeMaxUse=` if the journal lives only in `/run`), then restart journald:
+
+   ```sh
+   sudo install -d /etc/systemd/journald.conf.d
+   printf '[Journal]\nSystemMaxUse=100M\n' |
+     sudo tee /etc/systemd/journald.conf.d/size.conf
+   sudo systemctl restart systemd-journald
+   ```
+
+   The unit also sets `LogRateLimitIntervalSec=30s` and `LogRateLimitBurst=100`.
+
+Don't run the exporter with `sudo`: it listens on the network, and as root any bug in the
+HTTP path or a dependency would be root on the Pi.
+
+The unit runs from `/var/lib/weather-station` (`StateDirectory=`), so the checkout stays
+read-only under `ProtectSystem=strict`. Its `DeviceAllow=` lines are commented out: turn
+them on only after checking on the Pi that the I²C reads and the anemometer's edge
+detection still work.
 
 ## Smoke check
 
