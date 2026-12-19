@@ -1,0 +1,57 @@
+# Sample systemd unit for the weather station exporter.
+#
+# A sample, not verified on hardware: the sandboxing options below have not been
+# tested on a Pi with the sensors attached. See README "Run as a service" for the
+# user, install path and journald setup it expects.
+#
+# Install: sudo cp weather-station.service /etc/systemd/system/
+#          sudo systemctl daemon-reload
+#          sudo systemctl enable --now weather-station
+
+[Unit]
+Description=Weather station Prometheus exporter
+Documentation=https://github.com/jfms7s/pi-weather-station-exporter
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=weather
+Group=weather
+SupplementaryGroups=i2c gpio
+
+# The checkout stays read-only. lgpio creates a notification pipe in the current
+# directory at import, so the process runs from a writable state directory
+# (/var/lib/weather-station, created by systemd and owned by User=).
+StateDirectory=weather-station
+WorkingDirectory=/var/lib/weather-station
+ExecStart=/opt/weather-station/.venv/bin/python /opt/weather-station/Weather_Station.py
+
+# Configuration (README "Configuration"); uncomment to change a default.
+#Environment=WEATHER_BIND=127.0.0.1
+#Environment=WEATHER_PORT=8705
+#Environment=WEATHER_LOG_LEVEL=WARNING
+
+Restart=always
+RestartSec=10
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+# A failing sensor can log on every read; drop bursts beyond this. Cap the journal's
+# total size too (SystemMaxUse= in /etc/systemd/journald.conf, see README).
+LogRateLimitIntervalSec=30s
+LogRateLimitBurst=100
+
+# Device allowlist: enable after testing on the Pi. Any DeviceAllow= line turns
+# every other device off, and GPIO edge detection and the I2C reads are unverified
+# under it. The DHT22 is read through sysfs (/sys/bus/iio), which needs no device node.
+# The GPIO chip is gpiochip0 on current Raspberry Pi OS kernels, including the Pi 5;
+# check with `ls /dev/gpiochip*`.
+#DeviceAllow=/dev/i2c-1 rw
+#DeviceAllow=/dev/gpiochip0 rw
+
+[Install]
+WantedBy=multi-user.target
